@@ -185,6 +185,16 @@ def process_job_submission_from_params(
             status=400,
         ), None
 
+    # The experimental lookup reads only the request, so it runs before the quota
+    # reservation: under execution v2 that reservation locks the key's quota row until
+    # the submission commits, and parallel submissions from one key wait on it.
+    experimental_results = get_experimental_results(
+        params["use_experimental"],
+        params["methods"],
+        params["targets"],
+        dataframe,
+    )
+
     # --- Quota -----------------------------------------------------------------
 
     quota_subject = quota_subject or ip_address
@@ -212,13 +222,6 @@ def process_job_submission_from_params(
             exc_info=True,
         )
         user = None
-
-    experimental_results = get_experimental_results(
-        params["use_experimental"],
-        params["methods"],
-        params["targets"],
-        dataframe,
-    )
 
     job = create_job_record(
         params,

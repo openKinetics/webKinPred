@@ -73,21 +73,37 @@ def lookup_experimental(
 
     df = pd.read_csv(csv_path)
 
+    # Filtering the whole table once per pair took 96 s for 19,433 pairs (4 December),
+    # longer than the 100 s a request may take behind Cloudflare. One pass records the
+    # first row of each (InChI, sequence) pair, which is the row that filter returned.
+    # Only string pairs are indexed; anything else is still matched by the filter.
+    first_rows: dict[tuple[str, str], int] = {}
+    for position, key in enumerate(zip(df["substrate_inchi"], df["protein_sequence"])):
+        if isinstance(key[0], str) and isinstance(key[1], str):
+            first_rows.setdefault(key, position)
+    inchis: dict[str, str | None] = {}
+
     results: list[dict[str, Any]] = []
     for idx, (prot_seq, substrate) in enumerate(zip(prot_seqs, substrates)):
-        substrate_inchi = smiles_to_inchi(substrate)
+        if isinstance(substrate, str):
+            if substrate not in inchis:
+                inchis[substrate] = smiles_to_inchi(substrate)
+            substrate_inchi = inchis[substrate]
+        else:
+            substrate_inchi = smiles_to_inchi(substrate)
         if substrate_inchi is None or "InChI=" not in substrate_inchi:
             results.append({"found": False, "idx": idx})
             continue
-        df_subset = df[df["substrate_inchi"] == substrate_inchi]
-        df_subset = df_subset[df_subset["protein_sequence"] == prot_seq]
-        if df_subset.empty:
+        if isinstance(prot_seq, str):
+            position = first_rows.get((substrate_inchi, prot_seq))
+            row = None if position is None else df.iloc[position]
+        else:
+            df_subset = df[df["substrate_inchi"] == substrate_inchi]
+            df_subset = df_subset[df_subset["protein_sequence"] == prot_seq]
+            row = None if df_subset.empty else df_subset.iloc[0]
+        if row is None:
             results.append({"found": False, "idx": idx})
             continue
-
-        row = df_subset.iloc[0]  # Get the first matching row
-        if isinstance(row, pd.DataFrame):
-            row = row.iloc[0]
 
         # Blank CSV cells arrive as NaN. A request's specification is stored as JSON
         # and checksummed with allow_nan=False, so a matched row with a blank field
