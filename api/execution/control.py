@@ -9,7 +9,7 @@ from datetime import timedelta
 from itertools import combinations
 
 from django.conf import settings
-from django.db import connection, transaction
+from django.db import OperationalError, connection, transaction
 from django.db.models import BooleanField, Case, Exists, OuterRef, Q, Sum, Value, When
 from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
@@ -257,6 +257,35 @@ def _preempt_background(stage, resources, active, host):
                 )
                 return True
     return False
+
+
+# Per-residue embedding matrices are transient: they are deleted once every
+# prediction that reads them has finished. Near the disk floor, a producer of
+# more matrices takes the room those predictions need to start, and the
+# floor guard then stops running attempts. On 2026-12-04, 58 GB of OmniESI
+# matrices waited on the GPU host behind ~500 ready predictions while it used
+# 6 of its 20 CPUs. A producer therefore keeps this much more free disk than
+# the floor while a consumer of transient inputs is runnable to drain it.
+TRANSIENT_PRODUCER_HEADROOM = 20 * 1024**3
+CONSUMER_PROBE_TIMEOUT = "500ms"
+
+
+def _yields_to_consumers(stage, resources, active, host, consumers_runnable):
+    if (
+        stage.kind != "embedding"
+        or not Artifact.objects.filter(producer=stage, retention="transient").exists()
+    ):
+        return False
+    budgets = {
+        **host.budgets,
+        "disk_headroom": host.budgets.get("disk_headroom", 0)
+        + host.budgets.get("transient_producer_headroom", TRANSIENT_PRODUCER_HEADROOM),
+    }
+    if admit(resources, active, budgets, host.telemetry, gpu=bool(resources.get("vram"))).fits:
+        return False
+    # Without a runnable consumer, holding producers back frees nothing and
+    # could leave consumers waiting forever for the inputs they still lack.
+    return consumers_runnable(stage.method)
 
 
 def _admission_wait(stage, profile, resources, host, reason, now):
@@ -606,6 +635,42 @@ def claim_batch(host_id: str, limit: int = 1):
         )[:512]
     )
     admitted, admitted_executions = [], set()
+    consumers = {}
+
+    def transient_consumers_runnable(method):
+        # Asked only when a producer is near the floor; once per method and
+        # claim. A method's matrices are read by its own later stages, and the
+        # method filter keeps this probe off the rest of the ready backlog.
+        if method not in consumers:
+            probe = (
+                runnable.filter(method=method)
+                .exclude(kind="embedding")
+                .filter(
+                    Exists(
+                        ArtifactDependency.objects.filter(
+                            stage_id=OuterRef("pk"), artifact__retention="transient"
+                        )
+                    )
+                )
+            )
+            # About 0.1 s on production; a method with thousands of ready
+            # stages without such inputs took over 3 s. Past its own bound the
+            # producer is admitted as before rather than failing the claim.
+            try:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT current_setting('statement_timeout'),"
+                        " set_config('statement_timeout', %s, true)",
+                        [CONSUMER_PROBE_TIMEOUT],
+                    )
+                    claim_timeout = cursor.fetchone()[0]
+                    consumers[method] = probe.exists()
+                    cursor.execute(
+                        "SELECT set_config('statement_timeout', %s, true)", [claim_timeout]
+                    )
+            except OperationalError:
+                consumers[method] = False
+        return consumers[method]
 
     def rank(index):
         # The database order, with ``job_has_active`` refreshed for requests that
@@ -798,6 +863,11 @@ def claim_batch(host_id: str, limit: int = 1):
                 result.reason,
                 now,
             )
+            continue
+        if _yields_to_consumers(stage, resources, active, host, transient_consumers_runnable):
+            # No GPU barrier: other GPU work does not add transient bytes.
+            stage.waiting_reason = "waiting_consumers"
+            stage.save(update_fields=["waiting_reason"])
             continue
         admitted_at = timezone.now()
         attempt = ExecutionAttempt.objects.create(
