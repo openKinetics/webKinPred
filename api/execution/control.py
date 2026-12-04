@@ -260,32 +260,143 @@ def _preempt_background(stage, resources, active, host):
 
 
 # Per-residue embedding matrices are transient: they are deleted once every
-# prediction that reads them has finished. Near the disk floor, a producer of
-# more matrices takes the room those predictions need to start, and the
-# floor guard then stops running attempts. On 2026-12-04, 58 GB of OmniESI
-# matrices waited on the GPU host behind ~500 ready predictions while it used
-# 6 of its 20 CPUs. A producer therefore keeps this much more free disk than
-# the floor while a consumer of transient inputs is runnable to drain it.
-TRANSIENT_PRODUCER_HEADROOM = 20 * 1024**3
-CONSUMER_PROBE_TIMEOUT = "500ms"
+# prediction that reads them has finished. Near the disk floor, any other
+# admission takes the room those predictions need to start, so the matrices
+# stay, and the floor guard then stops running attempts. On 2026-12-04, 58 GB
+# of OmniESI matrices waited on the GPU host behind ~500 ready predictions
+# while CatPred embeddings took each freed gigabyte and the host used 6 of its
+# 20 CPUs. Within this margin of the floor, while such a consumer ("drain") is
+# runnable, only drains, priority requests and final assembly are admitted.
+TRANSIENT_DRAIN_HEADROOM = 20 * 1024**3
+DRAIN_PROBE_TIMEOUT = "500ms"
+DRAIN_INPUT_SAMPLE = 16
+# Methods whose embedding stages write transient outputs, learned from the
+# producers that ran in the last day or are ready now (older stages of the
+# same profile can predate the retention policy). Kept per process.
+_transient_methods_cache: dict = {}
+TRANSIENT_METHODS_SECONDS = 600
 
 
-def _yields_to_consumers(stage, resources, active, host, consumers_runnable):
-    if (
-        stage.kind != "embedding"
-        or not Artifact.objects.filter(producer=stage, retention="transient").exists()
-    ):
-        return False
-    budgets = {
-        **host.budgets,
-        "disk_headroom": host.budgets.get("disk_headroom", 0)
-        + host.budgets.get("transient_producer_headroom", TRANSIENT_PRODUCER_HEADROOM),
-    }
-    if admit(resources, active, budgets, host.telemetry, gpu=bool(resources.get("vram"))).fits:
-        return False
-    # Without a runnable consumer, holding producers back frees nothing and
-    # could leave consumers waiting forever for the inputs they still lack.
-    return consumers_runnable(stage.method)
+def _bounded(query, default):
+    """Run ``query()`` under the probe's own statement limit; ``default`` past it."""
+    try:
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT current_setting('statement_timeout'),"
+                " set_config('statement_timeout', %s, true)",
+                [DRAIN_PROBE_TIMEOUT],
+            )
+            claim_timeout = cursor.fetchone()[0]
+            result = query()
+            cursor.execute("SELECT set_config('statement_timeout', %s, true)", [claim_timeout])
+            return result
+    except OperationalError:
+        return default
+
+
+def _transient_methods():
+    now = time.monotonic()
+    if _transient_methods_cache.get("until", 0) > now:
+        return _transient_methods_cache["methods"]
+
+    def learn():
+        methods = set()
+        for producers in (
+            WorkStage.objects.filter(
+                kind="embedding", completed_at__gte=timezone.now() - timedelta(days=1)
+            ),
+            WorkStage.objects.filter(kind="embedding", state="ready"),
+        ):
+            for method, pk in (
+                producers.exclude(profile_id=None)
+                .order_by("profile_id")
+                .distinct("profile_id")
+                .values_list("method", "pk")
+            ):
+                if (
+                    method not in methods
+                    and Artifact.objects.filter(producer_id=pk, retention="transient").exists()
+                ):
+                    methods.add(method)
+        return methods
+
+    methods = _bounded(learn, None)
+    _transient_methods_cache.update(
+        methods=_transient_methods_cache.get("methods", set()) if methods is None else methods,
+        until=now + (60 if methods is None else TRANSIENT_METHODS_SECONDS),
+    )
+    return _transient_methods_cache["methods"]
+
+
+def _reads_transient(stage):
+    # A sample of the first inputs: on production an OmniESI prediction's first
+    # input is its request file and the next 126 are matrices. Checking every
+    # input of a 1,000-input prediction cost a random heap read each.
+    sample = (
+        ArtifactDependency.objects.filter(stage=stage)
+        .order_by("id")
+        .values("artifact_id")[:DRAIN_INPUT_SAMPLE]
+    )
+    return Artifact.objects.filter(pk__in=sample, retention="transient").exists()
+
+
+class _Drains:
+    """Per-claim view of runnable consumers of transient inputs on one host."""
+
+    def __init__(self, runnable, profiles, host):
+        self.runnable, self.profiles, self.host = runnable, profiles, host
+        self._runnable = None
+
+    def runnable_here(self):
+        if self._runnable is None:
+            self.methods = _transient_methods()
+            consumers = [
+                p for p in self.profiles if p.stage_kind != "embedding" and p.method in self.methods
+            ]
+            room = self.host.telemetry.get("disk_free", 0) - self.host.budgets.get(
+                "disk_headroom", 0
+            )
+            # Holding other work back cannot help a drain that would not fit
+            # even on an idle host; it would only stop everything.
+            self._runnable = bool(consumers) and room >= min(
+                max(p.resources.get("disk", 0), p.runtime_floor.get("disk", 0)) for p in consumers
+            )
+            if self._runnable:
+                probe = (
+                    self.runnable.filter(method__in=sorted(self.methods))
+                    .exclude(kind="embedding")
+                    .filter(
+                        Exists(
+                            ArtifactDependency.objects.filter(
+                                stage_id=OuterRef("pk"), artifact__retention="transient"
+                            )
+                        )
+                    )
+                )
+                # About 0.1 s on production. A method with thousands of ready
+                # stages without such inputs took over 3 s; past this probe's
+                # own bound, work is admitted as before the margin existed.
+                self._runnable = _bounded(probe.exists, False)
+        return self._runnable
+
+    def holds(self, stage, resources, active):
+        if max(stage.priority, stage.execution.priority) > 0 or stage.kind == "assemble":
+            # Priority requests and final assembly of finished results are
+            # never held for the backlog.
+            return False
+        margin = self.host.budgets.get("transient_drain_headroom", TRANSIENT_DRAIN_HEADROOM)
+        budgets = {
+            **self.host.budgets,
+            "disk_headroom": self.host.budgets.get("disk_headroom", 0) + margin,
+        }
+        gpu = bool(resources.get("vram"))
+        if admit(resources, active, budgets, self.host.telemetry, gpu=gpu).fits:
+            return False
+        if not self.runnable_here():
+            return False
+        return not (
+            stage.kind != "embedding" and stage.method in self.methods and _reads_transient(stage)
+        )
 
 
 def _admission_wait(stage, profile, resources, host, reason, now):
@@ -635,42 +746,7 @@ def claim_batch(host_id: str, limit: int = 1):
         )[:512]
     )
     admitted, admitted_executions = [], set()
-    consumers = {}
-
-    def transient_consumers_runnable(method):
-        # Asked only when a producer is near the floor; once per method and
-        # claim. A method's matrices are read by its own later stages, and the
-        # method filter keeps this probe off the rest of the ready backlog.
-        if method not in consumers:
-            probe = (
-                runnable.filter(method=method)
-                .exclude(kind="embedding")
-                .filter(
-                    Exists(
-                        ArtifactDependency.objects.filter(
-                            stage_id=OuterRef("pk"), artifact__retention="transient"
-                        )
-                    )
-                )
-            )
-            # About 0.1 s on production; a method with thousands of ready
-            # stages without such inputs took over 3 s. Past its own bound the
-            # producer is admitted as before rather than failing the claim.
-            try:
-                with transaction.atomic(), connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT current_setting('statement_timeout'),"
-                        " set_config('statement_timeout', %s, true)",
-                        [CONSUMER_PROBE_TIMEOUT],
-                    )
-                    claim_timeout = cursor.fetchone()[0]
-                    consumers[method] = probe.exists()
-                    cursor.execute(
-                        "SELECT set_config('statement_timeout', %s, true)", [claim_timeout]
-                    )
-            except OperationalError:
-                consumers[method] = False
-        return consumers[method]
+    drains = _Drains(runnable, available_profiles, host)
 
     def rank(index):
         # The database order, with ``job_has_active`` refreshed for requests that
@@ -864,8 +940,8 @@ def claim_batch(host_id: str, limit: int = 1):
                 now,
             )
             continue
-        if _yields_to_consumers(stage, resources, active, host, transient_consumers_runnable):
-            # No GPU barrier: other GPU work does not add transient bytes.
+        if drains.holds(stage, resources, active):
+            # No GPU barrier: only room for the drains is being kept.
             stage.waiting_reason = "waiting_consumers"
             stage.save(update_fields=["waiting_reason"])
             continue
