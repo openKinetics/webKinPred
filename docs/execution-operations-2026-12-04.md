@@ -93,7 +93,106 @@ clones are `production34-assembly-rows100000`, `gpu16-CatPred-similarity-rows100
 `production16-CatPred-similarity-rows100000`. `bind_profiles()` then bound all 12 stages, and
 no ready stage is unbound.
 
+## API submissions timed out behind Cloudflare (HTTP 524)
+
+A bulk API user (key `ak_f7eb2`, the source of the 3 December batch) reported HTTP 524
+errors when submitting large files and when polling status with several scripts in
+parallel. Cloudflare returns 524 when the origin has not answered within 100 s. The server
+kept working and created the job anyway, so the client resubmitted: one 19,433-row input was
+submitted three times (`J6OVvGx`, `qP7JhcV`, `QsJp8wI`).
+
+Server-side durations of `POST /api/v1/submit/`:
+
+| Request | Server time |
+| --- | --- |
+| 4 × 76,900-row CatPred files, in parallel (3 December 12:29) | 234-252 s |
+| 19,433-row OmniESI files with experimental values, in parallel | 58-257 s |
+| 19,433-row OmniESI files with experimental values, sequentially (4 December) | 57-71 s |
+
+Status requests themselves took 0.1-0.5 s. Their 524s came from waiting for one of the 12
+gunicorn workers while parallel submissions occupied them for minutes.
+
+Two causes:
+
+- **Experimental lookup.** `lookup_experimental` filtered the whole experimental table
+  (57,000 Km or 24,000 kcat rows) once per protein/substrate pair: 96 s for 19,433 rows.
+  It now indexes the table once by (InChI, sequence), keeping the first row of each pair as
+  the filter did, and converts each distinct substrate once. It returned identical results
+  for all 20 distinct inputs submitted on 3-4 December and for 3,040 pairs drawn from the
+  tables, in about 2 s per 19,433 rows.
+- **Quota lock.** Under execution v2 the quota reservation locks the key's `QuotaDay` row
+  until the submission transaction commits, and the lookup ran after it. Parallel
+  submissions from one key therefore ran one at a time while each held a worker. The
+  4 parallel CatPred submissions created their jobs 9, 6 and 10 s apart, each just after the
+  previous commit. The lookup now runs before the reservation.
+
+A 19,433-row submission with experimental values now takes 2.2-3.7 s. The upload time of
+the 76,900-row (56 MB) files was not established. Parsing and validating them takes about
+1 s, so most of their 225 s before job creation was probably upload or queueing.
+
+## Neither executor ran anything from 13:40 to 15:34
+
+From 13:40 the GPU host admitted nothing, and every attempt production admitted was
+reconciled away (22-24 times each for single-row jobs of other users). The causes
+interlocked:
+
+- **GPU page held entirely.** At 70.2 GiB free the GPU host was at its floor plus the drain
+  margin. Its 512-row candidate page, ordered by submission time, held only CatPred
+  embeddings from the 76,900-row requests, and r161/r162 held both of their profiles. The
+  OmniESI predictions that drain the floor were behind them, so the claim admitted nothing.
+- **Production page full of unrunnable work.** Production advertises OmniESI prediction
+  profiles for Km only. Its page took the GPU host's ready OmniESI kcat predictions too,
+  because other hosts' profiles joined the page by method and model identity without
+  regard to target. Each was fetched, given its own alternatives query (loading full
+  profile rows), and rejected for its target, at about 100 ms each.
+- **Claims past the agent's patience.** Production claims took 9.5-10 s against the agent's
+  8 s request timeout. The one attempt each claim admitted at the end was reconciled.
+- **Row locks.** While scanning, production held `FOR UPDATE SKIP LOCKED` row locks on those
+  OmniESI predictions, so the GPU host's claims skipped them as well.
+
+Code changes (commit a56f9ae):
+
+- Profiles all of whose non-priority stages are held are decided once per claim and leave
+  the page before it is cut, so drains and other work reach it.
+- Another host's profile joins the page only when its targets can overlap a fitting local
+  profile.
+- Alternatives are queried once per method per claim.
+- A scan that has admitted nothing stops after 4 s (`CLAIM_SCAN_SECONDS`).
+
+The fix went live at 15:34:11. Both fixes were copied into the running backend container
+and gunicorn was sent `SIGHUP` right after a submission finished. New workers loaded the
+code while old ones finished their requests, so no request was cut off. The backend is the
+only container that runs claims and submissions.
+
+In the first 6 minutes:
+
+- 49 OmniESI predictions completed on the GPU host.
+- Production completed 19 attempts and had one reconciled.
+- Production claims took a median of 1.4 s.
+
+Image `webkinpred-control-fix:r164` (FROM r163, FROM r162) holds the same code. It still has
+to be deployed with `release164/deploy_control164.sh`, bracketed by `preserve113.sh`, so that
+a recreated container does not fall back to r162.
+
+After the fix, 160 OmniESI predictions of `QsJp8wI` went to `recovering`. That request
+duplicates `J6OVvGx`, and its predictions reuse matrices that retention correctly deleted
+once `J6OVvGx` finished (cleanups at 04:49, 10:38 and 10:39). The claim schedules their
+regeneration, as designed.
+
 ## Still open
 
 Production free space was 66.0 GiB, down from 76.1 GiB on 27 November. In that week the
 execution database grew by 5 GB, job media by 0.55 GB and blobs by 2.8 GB.
+
+Once submissions became fast, the bulk user submitted about 100 requests within the hour:
+
+| Method | Distinct inputs | Rows |
+| --- | --- | --- |
+| OmniESI | 61 | 1,302,068 |
+| KinForm-L | 31 (still arriving at 15:39) | 602,399 |
+| CatPred | 7 | 318,133 |
+
+Twenty requests of other users (55,038 rows) wait behind them in submission order. The
+existing lowest-priority rule (`execution_background_priority --api-key-prefix ak_f7eb2`,
+as already used for `ak_cedf2c7`) would run them on spare capacity only. It was not applied
+without the operator's decision.
