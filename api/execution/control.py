@@ -394,9 +394,11 @@ class _Drains:
             return False
         if not self.runnable_here():
             return False
-        return not (
-            stage.kind != "embedding" and stage.method in self.methods and _reads_transient(stage)
-        )
+        return not (self.per_stage(stage) and _reads_transient(stage))
+
+    def per_stage(self, stage):
+        """Whether being a drain depends on the stage's own inputs, not its profile."""
+        return stage.kind != "embedding" and stage.method in self.methods
 
 
 def _admission_wait(stage, profile, resources, host, reason, now):
@@ -743,10 +745,11 @@ def claim_batch(host_id: str, limit: int = 1):
             "job_has_active",
             "execution_id",
             "profile__resources__vram",
+            "profile_id",
         )[:512]
     )
     admitted, admitted_executions = [], set()
-    drains = _Drains(runnable, available_profiles, host)
+    drains, held_profiles = _Drains(runnable, available_profiles, host), set()
 
     def rank(index):
         # The database order, with ``job_has_active`` refreshed for requests that
@@ -755,9 +758,9 @@ def claim_batch(host_id: str, limit: int = 1):
         # Within a class and priority, GPU work is examined first: the device
         # is the scarce resource, and CPU work fills whatever capacity remains
         # instead of filling a batch before any waiting GPU stage is reached.
-        _, offline, background, priority, other_hosts, has_active, execution, vram = candidate_rows[
-            index
-        ]
+        _, offline, background, priority, other_hosts, has_active, execution, vram, _ = (
+            candidate_rows[index]
+        )
         return (
             background,
             -priority,
@@ -770,11 +773,13 @@ def claim_batch(host_id: str, limit: int = 1):
 
     order, position = sorted(range(len(candidate_rows)), key=rank), 0
     while position < len(order):
-        ident, has_offline_input, background, *_ = candidate_rows[order[position]]
+        ident, has_offline_input, background, *_, profile_id = candidate_rows[order[position]]
         position += 1
         if len(admitted) >= limit or (admitted and time.monotonic() - began >= CLAIM_BATCH_SECONDS):
             break
         if background and foreground_demand:
+            continue
+        if profile_id in held_profiles:
             continue
         stage = (
             WorkStage.objects.select_related("execution__job", "profile")
@@ -871,6 +876,16 @@ def claim_batch(host_id: str, limit: int = 1):
                 now,
             )
             continue
+        # Before any per-input query: near the floor most of a 512-row page can
+        # be held, and each held stage must stay cheap under the host lock.
+        if drains.holds(stage, resources, active):
+            if not drains.per_stage(stage):
+                held_profiles.add(profile_id)  # Same verdict for its other stages.
+            if stage.waiting_reason != "waiting_consumers":
+                # No GPU barrier: only room for the drains is being kept.
+                stage.waiting_reason = "waiting_consumers"
+                stage.save(update_fields=["waiting_reason"])
+            continue
         if (
             stage.artifacts.filter(artifact__locations__ready=True).values("pk").distinct().count()
             != stage.artifacts.count()
@@ -939,11 +954,6 @@ def claim_batch(host_id: str, limit: int = 1):
                 result.reason,
                 now,
             )
-            continue
-        if drains.holds(stage, resources, active):
-            # No GPU barrier: only room for the drains is being kept.
-            stage.waiting_reason = "waiting_consumers"
-            stage.save(update_fields=["waiting_reason"])
             continue
         admitted_at = timezone.now()
         attempt = ExecutionAttempt.objects.create(

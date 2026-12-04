@@ -189,3 +189,50 @@ def test_the_drain_probe_restores_the_claim_statement_limit(ready_work, monkeypa
     monkeypatch.setattr(control, "serialize_attempt", recording)
     assert claimed(host) == {str(consumer.pk)}
     assert limits == ["3s"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_held_stages_stay_cheap_under_the_host_lock(ready_work):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    host, producer, consumer = producer_and_consumer(ready_work, disk_free=20 * GIB)
+    for i in range(10):
+        WorkStage.objects.create(
+            execution=producer.execution,
+            key=f"more-{i}",
+            kind="embedding",
+            method="OmniESI",
+            profile=producer.profile,
+        )
+    # A second drain that stays runnable (the host has RAM for one at a time).
+    second = WorkStage.objects.create(
+        execution=consumer.execution,
+        key="second-drain",
+        kind="predict",
+        method="OmniESI",
+        profile=consumer.profile,
+    )
+    for dependency in consumer.artifacts.all():
+        ArtifactDependency.objects.create(
+            stage=second, artifact=dependency.artifact, path=dependency.path
+        )
+
+    def claim_queries():
+        with CaptureQueriesContext(connection) as queries:
+            admitted = claimed(host)
+        sql = [q["sql"] for q in queries.captured_queries]
+        return (
+            admitted,
+            sum(s.startswith("UPDATE") and "'waiting_consumers'" in s for s in sql),
+            sum('SUM("api_artifact"."size")' in s for s in sql),
+        )
+
+    # One held stage settles the verdict for its profile; the other ten cost
+    # nothing, and held stages never reach the per-input queries.
+    assert claim_queries() == ({str(consumer.pk)}, 1, 1)
+    assert held(producer)
+    assert not WorkStage.objects.filter(key__startswith="more-", waiting_reason__gt="").exists()
+    # Unchanged reasons are not rewritten on the next claim.
+    assert claim_queries() == (set(), 0, 0)
+    assert held(producer)
