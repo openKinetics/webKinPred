@@ -85,7 +85,7 @@ def claimed(host):
 
 def held(stage):
     stage.refresh_from_db()
-    return stage.state == "ready" and stage.waiting_reason == "waiting_consumers"
+    return stage.state == "ready" and not ExecutionAttempt.objects.filter(stage=stage).exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -228,11 +228,38 @@ def test_held_stages_stay_cheap_under_the_host_lock(ready_work):
             sum('SUM("api_artifact"."size")' in s for s in sql),
         )
 
-    # One held stage settles the verdict for its profile; the other ten cost
-    # nothing, and held stages never reach the per-input queries.
-    assert claim_queries() == ({str(consumer.pk)}, 1, 1)
+    # The held profile leaves the page before it is cut: its eleven stages
+    # cost nothing, and held stages never reach the per-input queries.
+    assert claim_queries() == ({str(consumer.pk)}, 0, 1)
     assert held(producer)
     assert not WorkStage.objects.filter(key__startswith="more-", waiting_reason__gt="").exists()
-    # Unchanged reasons are not rewritten on the next claim.
     assert claim_queries() == (set(), 0, 0)
     assert held(producer)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_held_profiles_leave_the_page_so_drains_beyond_it_are_reached(ready_work, monkeypatch):
+    # 4 December: older CatPred embeddings filled the whole 512-row page and
+    # were all held, so the drains behind them never reached it and the GPU
+    # host admitted nothing for two hours.
+    host, producer, consumer = producer_and_consumer(ready_work, disk_free=20 * GIB)
+    for i in range(4):
+        WorkStage.objects.create(
+            execution=producer.execution,
+            key=f"more-{i}",
+            kind="embedding",
+            method="OmniESI",
+            profile=producer.profile,
+        )
+    monkeypatch.setattr(control, "CANDIDATE_PAGE", 3)
+    assert claimed(host) == {str(consumer.pk)}
+    assert held(producer)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_held_profiles_still_admit_priority_requests(ready_work, monkeypatch):
+    host, producer, consumer = producer_and_consumer(ready_work, disk_free=20 * GIB)
+    producer.priority = 1
+    producer.save(update_fields=["priority"])
+    monkeypatch.setattr(control, "CANDIDATE_PAGE", 1)
+    assert claimed(host) == {str(producer.pk)}

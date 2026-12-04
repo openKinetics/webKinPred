@@ -379,18 +379,42 @@ class _Drains:
                 self._runnable = _bounded(probe.exists, False)
         return self._runnable
 
-    def holds(self, stage, resources, active):
-        if max(stage.priority, stage.execution.priority) > 0 or stage.kind == "assemble":
-            # Priority requests and final assembly of finished results are
-            # never held for the backlog.
-            return False
+    def _fits_with_margin(self, resources, active):
         margin = self.host.budgets.get("transient_drain_headroom", TRANSIENT_DRAIN_HEADROOM)
         budgets = {
             **self.host.budgets,
             "disk_headroom": self.host.budgets.get("disk_headroom", 0) + margin,
         }
         gpu = bool(resources.get("vram"))
-        if admit(resources, active, budgets, self.host.telemetry, gpu=gpu).fits:
+        return admit(resources, active, budgets, self.host.telemetry, gpu=gpu).fits
+
+    def held_profiles(self, profiles, active):
+        """Profiles all of whose non-priority stages are held, before the candidate page.
+
+        On 4 December the 512-row page held only CatPred embeddings, and both
+        their profiles were held, so the drains it kept room for never reached
+        the page and the GPU host admitted nothing for two hours. As in the
+        claim loop, only work that would otherwise be admitted is held.
+        """
+        methods = _transient_methods()
+        held = set()
+        for p in profiles:
+            if p.stage_kind == "assemble" or (p.stage_kind != "embedding" and p.method in methods):
+                continue
+            resources = {k: max(v, p.runtime_floor.get(k, v)) for k, v in p.resources.items()}
+            gpu = bool(resources.get("vram"))
+            if not admit(resources, active, self.host.budgets, self.host.telemetry, gpu=gpu).fits:
+                continue
+            if not self._fits_with_margin(resources, active):
+                held.add(p.pk)
+        return held if held and self.runnable_here() else set()
+
+    def holds(self, stage, resources, active):
+        if max(stage.priority, stage.execution.priority) > 0 or stage.kind == "assemble":
+            # Priority requests and final assembly of finished results are
+            # never held for the backlog.
+            return False
+        if self._fits_with_margin(resources, active):
             return False
         if not self.runnable_here():
             return False
@@ -469,7 +493,18 @@ def claim(host_id: str):
 # One ranked scan can admit several fitting stages. Re-ranking the whole
 # backlog for every slot made admissions, not resources, the throughput limit.
 CLAIM_BATCH_LIMIT = 8
+CANDIDATE_PAGE = 512
 CLAIM_BATCH_SECONDS = 2.0
+# Agents wait at most 8 s for a claim; an attempt admitted after they gave up is
+# reconciled away. On 4 December production claims scanned for 10 s, so every
+# attempt they admitted was lost. A scan that has admitted nothing stops here.
+CLAIM_SCAN_SECONDS = 4.0
+
+
+def _targets_overlap(source, profile):
+    """Whether a stage bound to ``source`` could run on ``profile`` by target."""
+    targets, source_targets = profile.settings.get("targets"), source.settings.get("targets")
+    return not targets or not source_targets or bool(set(targets) & set(source_targets))
 
 
 @transaction.atomic
@@ -631,6 +666,19 @@ def claim_batch(host_id: str, limit: int = 1):
             "created_at",
         )
     )
+    # Near the disk floor, profiles held for the drains leave the page before it
+    # is cut, so the drains and other work can reach it.
+    drains = _Drains(runnable, available_profiles, host)
+    held = drains.held_profiles(
+        [
+            p
+            for p in available_profiles
+            if p.fingerprint in advertised_fingerprints or (p.stage_kind, p.method) in methods
+        ],
+        active,
+    )
+    if held:
+        candidates = candidates.filter(~Q(profile_id__in=held) | Q(effective_priority__gt=0))
     # A page full of resource-blocked GPU work must not hide CPU work or a
     # compatible GPU pair beyond that page. Keep the oldest candidate of each
     # class for its waiting reason/fairness barrier, and preselect fitting
@@ -708,6 +756,11 @@ def claim_batch(host_id: str, limit: int = 1):
                     and source.stage_kind == p.stage_kind
                     and source.method == p.method
                     and source.settings.get("model_identity") == identity
+                    # A stage runs here only on a profile listing its target.
+                    # Production's OmniESI Km profiles let the GPU host's
+                    # thousands of kcat predictions fill its page, each
+                    # rejected after its own queries (4 December).
+                    and _targets_overlap(source, p)
                 )
         return Q(profile_id__in=ids)
 
@@ -746,10 +799,10 @@ def claim_batch(host_id: str, limit: int = 1):
             "execution_id",
             "profile__resources__vram",
             "profile_id",
-        )[:512]
+        )[:CANDIDATE_PAGE]
     )
     admitted, admitted_executions = [], set()
-    drains, held_profiles = _Drains(runnable, available_profiles, host), set()
+    held_profiles, alternatives_by_method = set(), {}
 
     def rank(index):
         # The database order, with ``job_has_active`` refreshed for requests that
@@ -777,6 +830,8 @@ def claim_batch(host_id: str, limit: int = 1):
         position += 1
         if len(admitted) >= limit or (admitted and time.monotonic() - began >= CLAIM_BATCH_SECONDS):
             break
+        if position > 1 and time.monotonic() - began >= CLAIM_SCAN_SECONDS:
+            break
         if background and foreground_demand:
             continue
         if profile_id in held_profiles:
@@ -797,13 +852,17 @@ def claim_batch(host_id: str, limit: int = 1):
         if gpu_barrier and profile.resources.get("vram", 0):
             continue
         if profile.fingerprint not in host.capabilities.get("profiles", []):
-            alternatives = ResourceProfile.objects.filter(
-                stage_kind=stage.kind,
-                method=stage.method,
-                validated=True,
-                suspended=False,
-                fingerprint__in=host.capabilities.get("profiles", []),
-            )
+            if (stage.kind, stage.method) not in alternatives_by_method:
+                alternatives_by_method[stage.kind, stage.method] = list(
+                    ResourceProfile.objects.filter(
+                        stage_kind=stage.kind,
+                        method=stage.method,
+                        validated=True,
+                        suspended=False,
+                        fingerprint__in=host.capabilities.get("profiles", []),
+                    )
+                )
+            alternatives = alternatives_by_method[stage.kind, stage.method]
             # Prefer the smallest reservation whose measured envelope covers
             # this input; an arbitrary first match could be one that cannot
             # admit the stage at all, or a wider envelope's larger reservation.
