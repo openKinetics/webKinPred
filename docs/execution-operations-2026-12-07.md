@@ -95,14 +95,25 @@ production can run. This last step was not traced directly.
 
 ## Still open
 
-- **GPU floor below one drain.** Cohorts can still fill the GPU host to less than one
-  prediction's reservation (about 2.8 GiB) above the floor. No prediction would then ever
-  fit, and the host would stay at its floor. Freeing space there (the cutover leftovers
-  awaiting the operator) or a cohort rule that always leaves one drain's room would remove
-  this.
-- **Claim query cost.** A `VACUUM (ANALYZE)` of `api_workstage_dependencies` (269 MB heap,
-  736 MB with indexes) would make the dependency check index-only again. It was not run:
-  production's database disk is a rotating HDD, and I/O pressure blocks its launches.
+- **The drain margin is off under this backlog.** Its probe ("is a consumer of transient
+  inputs runnable?") took 0.7-1.5 s against its own 500 ms bound, so it fell back to holding
+  nothing. Very few of the ready consumers are runnable: of 17,268 ready OmniESI and
+  KinForm-L predictions examined, 16 had all their dependencies complete. The rest wait for
+  further cohorts. A probe that looked up 16 runnable consumers directly took 0.85 s and
+  was not kept.
+- **Cohorts outrun their predictions.** Each OmniESI prediction needs matrices from several
+  cohorts. Cohorts admitted in age order can fill the GPU host with matrices whose
+  predictions still wait for other cohorts, and only finished predictions free them. With
+  less than one prediction's reservation (2.46-3.16 GiB) above the floor, none fits at all.
+  At 11:39 the room was 2.5 GiB. A durable fix would admit cohorts that complete waiting
+  predictions first. Freeing space on the GPU host (the cutover leftovers awaiting the
+  operator) buys time, not a cure.
+- **Claim query cost.** The claim's oldest-ready-stage query takes about 1.5 s, mostly random
+  index reads on the rotating disk while it proves that each ready stage's dependencies are
+  complete. A `VACUUM (ANALYZE)` of `api_workstage_dependencies` at 11:37 took 5 s without
+  raising I/O pressure. It removed that table's heap fetches but not the query time.
+  Claim 503s fell from about 160 per 10 minutes before 11:05 to 38 in 11:29-11:39, mostly
+  because of the priority change.
 - **Production database growth.** The execution database grew 17.7 GiB in three days
   (36.9 to 54.6 GiB), almost all from preparing the bulk user's jobs; 172 of 184 already
   have their stages. Production has 42 GiB free against its 15 GiB headroom.
