@@ -679,23 +679,6 @@ def claim_batch(host_id: str, limit: int = 1):
     )
     if held:
         candidates = candidates.filter(~Q(profile_id__in=held) | Q(effective_priority__gt=0))
-    # A page full of resource-blocked GPU work must not hide CPU work or a
-    # compatible GPU pair beyond that page. Keep the oldest candidate of each
-    # class for its waiting reason/fairness barrier, and preselect fitting
-    # profiles before applying the bounded scan.
-    cpu_stage = Q(profile__resources__vram__isnull=True) | Q(profile__resources__vram__lte=0)
-    # One bounded top-1 per class. DISTINCT ON had to sort the whole eligible
-    # backlog and was the most expensive statement of every claim.
-    head_order = (
-        "effective_background",
-        "-effective_priority",
-        Coalesce("oldest_consumer_at", "execution__job__submission_time", "execution__created_at"),
-        "created_at",
-    )
-    oldest = [
-        candidates.filter(allocation).order_by(*head_order).values_list("pk", flat=True).first()
-        for allocation in (cpu_stage, Q(profile__resources__vram__gt=0))
-    ]
     fitting = []
     foreground_fitting = []
     for p in advertised:
@@ -708,37 +691,6 @@ def claim_batch(host_id: str, limit: int = 1):
             resources, retained, host.budgets, projected, gpu=bool(resources.get("vram"))
         ).fits:
             foreground_fitting.append(p)
-
-    # A large CPU-only backlog must not continually take the CPU capacity
-    # needed to start GPU workers. Reserve this share only while queued GPU
-    # work could fit after background allocations finish. Foreground requests
-    # retain their full admission/preemption rights.
-    gpu_waiting = oldest[1] is not None and any(p.resources.get("vram") for p in foreground_fitting)
-    cpu_only_used = sum(
-        row["resources"].get("cpu", 0) for row in active if not row["resources"].get("vram")
-    )
-
-    # Carve the GPU share from the CPUs actually reservable now. With overcommit
-    # the nominal budget can exceed them, which let CPU-only work take the CPUs
-    # GPU workers needed whenever other host load rose.
-    cpu_only_limit = cpu_capacity(host.budgets, host.telemetry) - host.budgets.get(
-        "gpu_cpu_reserve", 0
-    )
-
-    def background_cpu_fits(resources):
-        return (
-            not gpu_waiting
-            or resources.get("vram")
-            or cpu_only_used + resources.get("cpu", 0) <= cpu_only_limit
-        )
-
-    fitting = [
-        p
-        for p in fitting
-        if background_cpu_fits(
-            {key: max(value, p.runtime_floor.get(key, value)) for key, value in p.resources.items()}
-        )
-    ]
 
     def profile_capacity(profiles):
         # Resolve the small profile registry once, not large JSON identities for
@@ -778,6 +730,62 @@ def claim_batch(host_id: str, limit: int = 1):
     foreground_demand = (
         candidates.filter(foreground, has_offline_input=False).filter(foreground_capacity).exists()
     )
+    if foreground_demand:
+        # Background stages rank after all foreground ones and the scan below
+        # skips them while foreground demand exists, so ranking them cannot
+        # change what is admitted. On 7 December, with 158,000 ready background
+        # stages, checking their dependencies took the GPU host's candidate
+        # query 6.6 s against the 3 s statement limit, and every GPU claim
+        # failed while other users' GPU work waited.
+        candidates = candidates.filter(foreground)
+    # A page full of resource-blocked GPU work must not hide CPU work or a
+    # compatible GPU pair beyond that page. Keep the oldest candidate of each
+    # class for its waiting reason/fairness barrier, and preselect fitting
+    # profiles before applying the bounded scan.
+    cpu_stage = Q(profile__resources__vram__isnull=True) | Q(profile__resources__vram__lte=0)
+    # One bounded top-1 per class. DISTINCT ON had to sort the whole eligible
+    # backlog and was the most expensive statement of every claim.
+    head_order = (
+        "effective_background",
+        "-effective_priority",
+        Coalesce("oldest_consumer_at", "execution__job__submission_time", "execution__created_at"),
+        "created_at",
+    )
+    oldest = [
+        candidates.filter(allocation).order_by(*head_order).values_list("pk", flat=True).first()
+        for allocation in (cpu_stage, Q(profile__resources__vram__gt=0))
+    ]
+
+    # A large CPU-only backlog must not continually take the CPU capacity
+    # needed to start GPU workers. Reserve this share only while queued GPU
+    # work could fit after background allocations finish. Foreground requests
+    # retain their full admission/preemption rights.
+    gpu_waiting = oldest[1] is not None and any(p.resources.get("vram") for p in foreground_fitting)
+    cpu_only_used = sum(
+        row["resources"].get("cpu", 0) for row in active if not row["resources"].get("vram")
+    )
+
+    # Carve the GPU share from the CPUs actually reservable now. With overcommit
+    # the nominal budget can exceed them, which let CPU-only work take the CPUs
+    # GPU workers needed whenever other host load rose.
+    cpu_only_limit = cpu_capacity(host.budgets, host.telemetry) - host.budgets.get(
+        "gpu_cpu_reserve", 0
+    )
+
+    def background_cpu_fits(resources):
+        return (
+            not gpu_waiting
+            or resources.get("vram")
+            or cpu_only_used + resources.get("cpu", 0) <= cpu_only_limit
+        )
+
+    fitting = [
+        p
+        for p in fitting
+        if background_cpu_fits(
+            {key: max(value, p.runtime_floor.get(key, value)) for key, value in p.resources.items()}
+        )
+    ]
     capacity = (
         Q(pk__in=[pk for pk in oldest if pk is not None])
         | profile_capacity(fitting)

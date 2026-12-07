@@ -101,3 +101,43 @@ def test_a_claim_that_admitted_nothing_stops_before_the_agent_gives_up(ready_wor
     fitting.save(update_fields=["state"])
     monkeypatch.setattr(control, "CLAIM_SCAN_SECONDS", 0)
     assert claimed(host) == set()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_foreground_demand_keeps_background_stages_out_of_the_ranking(ready_work):
+    # 7 December: with 158,000 ready background stages, ranking them (and
+    # proving each one's dependencies complete) took the GPU host's candidate
+    # query 6.6 s against the claim's 3 s statement limit. Every GPU claim
+    # failed while other users' GPU work waited, although the scan skips
+    # background stages whenever foreground demand exists.
+    host, (bulk, normal) = ready_work
+    bulk.execution.background = True
+    bulk.execution.save(update_fields=["background"])
+
+    with CaptureQueriesContext(connection) as queries:
+        assert claimed(host) == {str(normal.pk)}
+    ranking = [
+        q["sql"]
+        for q in queries.captured_queries
+        if q["sql"].startswith('SELECT "api_workstage"."id"')
+        and "ORDER BY" in q["sql"]
+        and "CASE WHEN" in q["sql"]
+    ]
+    # The oldest stage of each allocation class and the candidate page.
+    assert len(ranking) == 3
+    bulk.refresh_from_db()
+    assert bulk.state == "ready"
+    with connection.cursor() as cursor:
+        for sql in ranking:
+            cursor.execute(sql.split(" FOR ")[0])
+            assert str(bulk.pk) not in {str(row[0]) for row in cursor.fetchall()}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_background_work_is_ranked_when_no_foreground_work_waits(ready_work):
+    host, (bulk, normal) = ready_work
+    bulk.execution.background = True
+    bulk.execution.save(update_fields=["background"])
+    normal.state = "completed"
+    normal.save(update_fields=["state"])
+    assert claimed(host) == {str(bulk.pk)}
