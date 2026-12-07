@@ -382,6 +382,80 @@ def test_capacity_lost_during_transfer_prevents_model_launch(tmp_path):
         agent.transfers.shutdown(wait=True)
 
 
+@pytest.mark.parametrize(
+    "observed_free, free_after_copy, launches",
+    [
+        (12.5, 12.5, True),
+        # A measurement from before the copy must not hide what the copy used.
+        (13.5, 11.5, False),
+    ],
+)
+def test_inputs_copied_for_an_attempt_count_once_at_launch(
+    tmp_path, monkeypatch, observed_free, free_after_copy, launches
+):
+    # 6-7 December: the GPU host sat just above its floor. Each OmniESI
+    # prediction fitted when claimed, copied its inputs, then counted them twice
+    # (in free disk and in its full reservation) and stopped, about 1,000 times.
+    from collections import namedtuple
+
+    from api.execution.errors import RecoverableExecutionError
+    from tools.executor import agent as module
+    from tools.executor.agent import Agent
+
+    mib = 1024**2
+    image = "sha256:" + "a" * 64
+    agent = Agent(
+        {
+            "root": str(tmp_path),
+            "host_id": "test",
+            "images": [image],
+            "budgets": {"ram": 8 * GIB, "cpu": 4, "disk": 8 * GIB, "disk_headroom": 10 * mib},
+        }
+    )
+    request = {
+        "id": "near-floor",
+        "image": image,
+        "kind": "predict",
+        "resources": {"ram": GIB, "cpu": 1, "disk": 3 * mib},
+    }
+    inputs = tmp_path / "attempts" / request["id"] / "media"
+    inputs.mkdir(parents=True)
+    (inputs / "residues.pt").write_bytes(b"x" * mib)
+    agent.jobs[request["id"]] = {"request": request, "container": None}
+    # When claimed, 13.5 MiB were free: 3.5 MiB above the headroom, enough for 3 MiB.
+    # The 1 MiB copy left 12.5 MiB, still enough for the 2 MiB the attempt has
+    # yet to write.
+    agent.observe = lambda: {
+        "ram_available": 16 * GIB,
+        "disk_free": observed_free * mib,
+        "attempts": {},
+    }
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(
+        module.shutil, "disk_usage", lambda path: usage(0, 0, int(free_after_copy * mib))
+    )
+
+    class Created(Exception):
+        pass
+
+    def docker(*args):
+        if args[0] == "create":
+            raise Created
+        return ""
+
+    agent.docker = docker
+    try:
+        if launches:
+            with pytest.raises(Created):
+                agent.launch(request)
+        else:
+            with pytest.raises(RecoverableExecutionError) as error:
+                agent.launch(request)
+            assert error.value.category == "waiting_disk"
+    finally:
+        agent.transfers.shutdown(wait=True)
+
+
 def test_supervisor_classifies_child_cuda_oom_and_retains_its_log(tmp_path, monkeypatch):
     import subprocess
     import time

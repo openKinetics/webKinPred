@@ -599,8 +599,25 @@ class Agent:
             for key, job in self.jobs.items()
             if key != ident
         ]
+        # The inputs just copied into this attempt's folder have already reduced
+        # free disk, and its reservation covers them as well. Read free disk after
+        # the copy and hold the attempt to the rest of its reservation only. On
+        # 6-7 December the double count stopped every OmniESI prediction on the
+        # GPU host near its floor (about 1,000 attempts): they were the only work
+        # allowed there and the only work that frees the floor.
+        telemetry["disk_free"] = shutil.disk_usage(self.root).free
+        active.append(
+            {
+                "resources": {"disk": limits.get("disk", 0)},
+                "observed": {"released": True, "disk": directory_bytes(work)},
+            }
+        )
         admission = admit(
-            limits, active, self.config["budgets"], telemetry, gpu=bool(limits.get("vram"))
+            dict(limits, disk=0),
+            active,
+            self.config["budgets"],
+            telemetry,
+            gpu=bool(limits.get("vram")),
         )
         if not admission.fits:
             from api.execution.errors import RecoverableExecutionError
