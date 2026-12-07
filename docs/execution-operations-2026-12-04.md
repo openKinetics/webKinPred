@@ -170,9 +170,10 @@ In the first 6 minutes:
 - Production completed 19 attempts and had one reconciled.
 - Production claims took a median of 1.4 s.
 
-Image `webkinpred-control-fix:r164` (FROM r163, FROM r162) holds the same code. It still has
-to be deployed with `release164/deploy_control164.sh`, bracketed by `preserve113.sh`, so that
-a recreated container does not fall back to r162.
+Image `webkinpred-control-fix:r164` (FROM r163, FROM r162) holds the same code. It was
+deployed at 15:47 with `release164/deploy_control164.sh`, bracketed by `preserve113.sh`: all
+205 unfinished jobs were present afterwards with unchanged checksums, and Redis was identical
+(legacy queue 5,002, control queue empty).
 
 After the fix, 160 OmniESI predictions of `QsJp8wI` went to `recovering`. That request
 duplicates `J6OVvGx`, and its predictions reuse matrices that retention correctly deleted
