@@ -93,6 +93,55 @@ production can run. This last step was not traced directly.
   - Preservation: 207 of 207 unfinished jobs present afterwards, checksums unchanged. Redis
     identical (legacy queue 5,002, control queue empty).
 
+## Freeing the GPU host's disk (16:35)
+
+The GPU host's 3.7 TB disk was 99 % full, mostly with research data. webKinPred admits
+work only while more than 50 GiB stays free (`disk_headroom`), and it sat at 52.6 GiB. The
+operator pointed out that much of the rest was safe to delete. Nothing was open, no research
+job was running, and each item can be regenerated:
+
+| Item | Freed |
+| --- | --- |
+| `/home/msp/.cache/tracker3`: GNOME desktop-search index, last written 30 November 2023; `tracker-miner-fs-3` masked since May 2025 | 134.7 GiB |
+| `/home/msp/.cache/pip` | 87.2 GiB |
+| `/home/msp/.cache/uv`: mostly hard links into existing environments | 0.1 GiB |
+| conda package tarballs and index cache (`conda clean --tarballs --index-cache`) | 12.9 GiB |
+
+Free space went from 52.6 to 287.5 GiB. Left for the operator to decide: the trash (62 GiB,
+including other people's files), the idle cutover image registry volume
+`webkinpred_release_registry` (53 GiB, no image served in 30 days),
+`production-backup` (17 GiB), `production-profile-archive29` (16 GiB) and the Hugging Face
+cache (243 GiB, which the supervisor mounts).
+
+## Release 166: GPU claims failed once the disk was free
+
+With room above the floor, almost every GPU profile fitted again, so the claim's candidate
+page took in the whole backlog. Its query proved the dependencies of 158,000 ready stages,
+mostly the bulk user's background work, and took 4.7-6.6 s against the 3 s statement limit.
+Every GPU claim ended in HTTP 503 or the agent's 8 s timeout. The GPU host had started
+nothing since 15:10, while about 1,360 of other users' stages, many of them GPU embeddings,
+were ready.
+
+Background stages rank after every foreground stage, and the scan skips them while
+foreground demand exists. So when foreground demand exists, the claim now ranks only
+foreground stages, for the oldest-stage queries and for the page (commit a99c8e7). This
+cannot change what is admitted. In a rolled-back dry run the GPU claim took 2.75 s and
+admitted a KinForm-H embedding.
+
+- Rollout: hot-patched at 16:43:48, then deployed at 16:50 as
+  `webkinpred-control-fix:r166` (FROM r165) with `release166/deploy_control166.sh`.
+- Preservation: all 193 unfinished jobs were present afterwards with unchanged checksums.
+  Redis was identical (legacy queue 5,002, control queue empty).
+- Result: in the next 12 minutes the GPU host completed 17 KinForm-binding predictions
+  and ran CatPred, CataPro and KinForm-H embeddings. Production completed 17 assemblies.
+
+While only background work is ready, the GPU host's page query still ranks the whole
+backlog. Of the first 2,048 ranked background stages, 45 had all their dependencies
+complete; of the first 8,192, 57. Sorting first and checking dependencies lazily therefore
+does not help. A set-based check over the unfinished stages took 7.9 s: about 2.2 million
+dependency edges point at unfinished stages. The durable fix is a per-stage "blocked" hint
+that completions and a sweep keep current, with the exact check kept for the page.
+
 ## Still open
 
 - **The drain margin is off under this backlog.** Its probe ("is a consumer of transient
