@@ -924,7 +924,15 @@ def claim_batch(host_id: str, limit: int = 1):
                 # Never ask background work admitted moments ago to yield. The
                 # next claim preempts against a ledger that includes this batch.
                 break
-            if not background and _preempt_background(stage, resources, active, host):
+            # Near the floor, work the margin holds must not stop a drain to take
+            # its disk either. On 7 December another user's embedding stopped a
+            # background OmniESI prediction 10 s after it started on the GPU
+            # host, 2.5 GiB above its floor; the drains are what free the floor.
+            if (
+                not background
+                and not drains.holds(stage, resources, active)
+                and _preempt_background(stage, resources, active, host)
+            ):
                 return []
             gpu_barrier |= _admission_wait(
                 stage,

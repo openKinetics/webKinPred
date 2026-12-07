@@ -7,6 +7,7 @@ from api.execution.models import (
     ArtifactDependency,
     ArtifactLocation,
     ExecutionAttempt,
+    ExecutionSpec,
     ResourceProfile,
     WorkStage,
 )
@@ -263,3 +264,38 @@ def test_held_profiles_still_admit_priority_requests(ready_work, monkeypatch):
     producer.save(update_fields=["priority"])
     monkeypatch.setattr(control, "CANDIDATE_PAGE", 1)
     assert claimed(host) == {str(producer.pk)}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_near_the_floor_held_work_never_stops_a_running_drain(ready_work):
+    # 7 December: 2.5 GiB above the GPU host's floor, another user's embedding
+    # stopped a background OmniESI prediction 10 s after it started, to take its
+    # disk. Had such work kept the last gigabytes, no prediction would have fitted
+    # again and nothing would have freed the floor.
+    host, producer, consumer = producer_and_consumer(ready_work, disk_free=20 * GIB)
+    host.budgets["disk"] = 32 * GIB
+    host.save()
+    consumer.profile.resources = {**consumer.profile.resources, "disk": 9 * GIB}
+    consumer.profile.save()
+    producer.profile.resources = {**producer.profile.resources, "disk": 2 * GIB}
+    producer.profile.save()
+    ExecutionSpec.objects.filter(pk=consumer.execution_id).update(background=True)
+    # Further drains wait behind the running one, as thousands did.
+    queued = WorkStage.objects.create(
+        execution=consumer.execution,
+        key="cpu-2",
+        kind="predict",
+        method="OmniESI",
+        profile=consumer.profile,
+    )
+    for artifact in ArtifactDependency.objects.filter(stage=consumer):
+        ArtifactDependency.objects.create(
+            stage=queued, artifact_id=artifact.artifact_id, path=artifact.path
+        )
+    assert claimed(host) == {str(consumer.pk)}
+    assert held(producer)
+    # Only stopping the drain would make room for the embedding.
+    assert claimed(host) == set()
+    attempt = ExecutionAttempt.objects.get(stage=consumer)
+    assert attempt.state == "leased" and not attempt.stop_requested
+    assert held(producer)
