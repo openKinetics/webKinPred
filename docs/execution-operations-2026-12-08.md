@@ -37,6 +37,7 @@ statement limit.
 
 **Upkeep.** Database triggers keep both columns current, because stages and dependency links
 change in many places: planning, cohorts, recovery, completion and bulk updates.
+
 - A trigger never waits for a stage another transaction holds; it skips it.
 - The controller refreshes the dependants of stages finished in the last 15 s every 2 s.
 - It also walks all unfinished stages in chunks of 2,000 every 10 s, about one pass in 30 minutes.
