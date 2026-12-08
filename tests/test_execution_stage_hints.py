@@ -138,6 +138,9 @@ def test_background_claims_rank_only_each_profiles_head(ready_work, monkeypatch)
     assert ranking
     with connection.cursor() as cursor:
         for sql in ranking:
+            # Ranked from stage IDs: starting from the requests probed the
+            # stages of every finished cross-job cohort request.
+            assert '"api_workstage"."id" IN (' in sql
             cursor.execute(sql.split(" FOR ")[0])
             assert str(second.pk) not in {str(row[0]) for row in cursor.fetchall()}
 

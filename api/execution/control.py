@@ -756,12 +756,23 @@ def claim_batch(host_id: str, limit: int = 1):
         .values_list("pk", flat=True)
     )
     foreground = Q(execution_id__in=normal_executions) | Q(pk__in=needed)
+    # Every ranking below starts from these stage IDs, not from the requests:
+    # finished cross-job cohort requests have no job and never count as
+    # finished, and on 8 December the planner probed the stages of all 8,572
+    # of them in every claim query (0.5-0.8 s each).
+    foreground_pool = set(needed) | set(
+        WorkStage.objects.filter(
+            state="ready", blocked=False, execution_id__in=normal_executions
+        ).values_list("pk", flat=True)
+    )
     # Nonlocking demand check also sees normal work another host is claiming.
     # It must not let a background request take that capacity in the meantime.
     # Use indexed stage ownership/IDs here: filtering the ordering CASE forces
     # PostgreSQL to inspect the whole background backlog to prove no demand.
     foreground_demand = (
-        candidates.filter(foreground, has_offline_input=False).filter(foreground_capacity).exists()
+        candidates.filter(pk__in=foreground_pool, has_offline_input=False)
+        .filter(foreground_capacity)
+        .exists()
     )
     if foreground_demand:
         # Background stages rank after all foreground ones and the scan below
@@ -770,7 +781,7 @@ def claim_batch(host_id: str, limit: int = 1):
         # stages, checking their dependencies took the GPU host's candidate
         # query 6.6 s against the 3 s statement limit, and every GPU claim
         # failed while other users' GPU work waited.
-        candidates = candidates.filter(foreground)
+        candidates = candidates.filter(pk__in=foreground_pool)
     else:
         # Rank background work from each profile's head of runnable stages in
         # queue order, not from the whole backlog. On 8 December, with 50,000
@@ -778,11 +789,18 @@ def claim_batch(host_id: str, limit: int = 1):
         # 3 s statement limit, and the GPU sat idle. Within a profile, a stage
         # past the head waits for the stages queued before it; across profiles
         # and for all foreground and priority work, the ranking is unchanged.
+        priority_executions = list(
+            ExecutionSpec.objects.filter(priority__gt=0)
+            .exclude(job__status__in=["Completed", "Failed"])
+            .values_list("pk", flat=True)
+        )
+        priority_stages = WorkStage.objects.filter(state="ready", blocked=False).filter(
+            Q(priority__gt=0) | Q(execution_id__in=priority_executions)
+        )
         candidates = candidates.filter(
-            foreground
-            | Q(pk__in=_queue_heads(eligible_ids, now))
-            | Q(priority__gt=0)
-            | Q(execution__priority__gt=0)
+            pk__in=foreground_pool
+            | set(_queue_heads(eligible_ids, now))
+            | set(priority_stages.values_list("pk", flat=True))
         )
     # A page full of resource-blocked GPU work must not hide CPU work or a
     # compatible GPU pair beyond that page. Keep the oldest candidate of each
