@@ -125,7 +125,7 @@ def test_background_claims_rank_only_each_profiles_head(ready_work, monkeypatch)
     for stage in (first, second):
         stage.execution.background = True
         stage.execution.save(update_fields=["background"])
-    monkeypatch.setattr(control, "BACKGROUND_HEADS", 1)
+    monkeypatch.setattr(control, "QUEUE_HEADS", 1)
     with CaptureQueriesContext(connection) as queries:
         assert claimed(host) == {str(first.pk)}
     ranking = [
@@ -148,7 +148,7 @@ def test_a_blocked_head_does_not_hide_runnable_background_work(ready_work, monke
     for stage in (first, second):
         stage.execution.background = True
         stage.execution.save(update_fields=["background"])
-    monkeypatch.setattr(control, "BACKGROUND_HEADS", 1)
+    monkeypatch.setattr(control, "QUEUE_HEADS", 1)
     first.dependencies.add(second)
     assert claimed(host) == {str(second.pk)}
 

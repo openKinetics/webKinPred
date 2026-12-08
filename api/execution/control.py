@@ -484,16 +484,18 @@ def _offline_input_stages(stages, offline_hosts, reachable_hosts):
     return {stage for stage, artifact in inputs if artifact in stranded}
 
 
-# Runnable background stages ranked per eligible profile, from the head of its queue.
-BACKGROUND_HEADS = 128
+# Runnable stages ranked per eligible profile while only background work can be admitted.
+QUEUE_HEADS = 128
 
 
-def _background_heads(profile_ids, now):
-    """Each profile's first ``BACKGROUND_HEADS`` runnable background stages.
+def _queue_heads(profile_ids, now):
+    """Each profile's first ``QUEUE_HEADS`` runnable stages, in queue order.
 
-    Read in queue order from ``stage_ready_queue``, so the cost follows the
-    number of profiles, not the backlog. The claim's ranking and exact checks
-    then apply to these stages as to any other.
+    Read from ``stage_ready_queue``, so the cost follows the number of profiles,
+    not the backlog: 0.2 s for 220 profiles on production on 8 December. The
+    claim's own filters (paused or finished requests) and exact checks then
+    apply to these stages as to any other. Joining requests here made the
+    planner start from 24,000 background executions instead (12.6 s).
     """
     if not profile_ids:
         return []
@@ -503,16 +505,13 @@ def _background_heads(profile_ids, now):
             SELECT h.id FROM unnest(%s::varchar[]) AS p(id)
             CROSS JOIN LATERAL (
                 SELECT w.id FROM api_workstage w
-                JOIN api_executionspec e ON e.id = w.execution_id
-                LEFT JOIN api_job j ON j.job_id = e.job_id
                 WHERE w.profile_id = p.id AND w.state = 'ready' AND NOT w.blocked
-                  AND w.available_at <= %s AND e.background AND NOT e.paused
-                  AND (j.status IS NULL OR j.status NOT IN ('Completed', 'Failed'))
+                  AND w.available_at <= %s
                 ORDER BY w.queued_at, w.created_at
                 LIMIT %s
             ) h
             """,
-            [list(profile_ids), now, BACKGROUND_HEADS],
+            [list(profile_ids), now, QUEUE_HEADS],
         )
         return [row[0] for row in cursor.fetchall()]
 
@@ -781,7 +780,7 @@ def claim_batch(host_id: str, limit: int = 1):
         # and for all foreground and priority work, the ranking is unchanged.
         candidates = candidates.filter(
             foreground
-            | Q(pk__in=_background_heads(eligible_ids, now))
+            | Q(pk__in=_queue_heads(eligible_ids, now))
             | Q(priority__gt=0)
             | Q(execution__priority__gt=0)
         )
