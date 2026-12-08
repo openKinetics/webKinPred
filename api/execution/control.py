@@ -484,6 +484,39 @@ def _offline_input_stages(stages, offline_hosts, reachable_hosts):
     return {stage for stage, artifact in inputs if artifact in stranded}
 
 
+# Runnable background stages ranked per eligible profile, from the head of its queue.
+BACKGROUND_HEADS = 128
+
+
+def _background_heads(profile_ids, now):
+    """Each profile's first ``BACKGROUND_HEADS`` runnable background stages.
+
+    Read in queue order from ``stage_ready_queue``, so the cost follows the
+    number of profiles, not the backlog. The claim's ranking and exact checks
+    then apply to these stages as to any other.
+    """
+    if not profile_ids:
+        return []
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT h.id FROM unnest(%s::varchar[]) AS p(id)
+            CROSS JOIN LATERAL (
+                SELECT w.id FROM api_workstage w
+                JOIN api_executionspec e ON e.id = w.execution_id
+                LEFT JOIN api_job j ON j.job_id = e.job_id
+                WHERE w.profile_id = p.id AND w.state = 'ready' AND NOT w.blocked
+                  AND w.available_at <= %s AND e.background AND NOT e.paused
+                  AND (j.status IS NULL OR j.status NOT IN ('Completed', 'Failed'))
+                ORDER BY w.queued_at, w.created_at
+                LIMIT %s
+            ) h
+            """,
+            [list(profile_ids), now, BACKGROUND_HEADS],
+        )
+        return [row[0] for row in cursor.fetchall()]
+
+
 @transaction.atomic
 def claim(host_id: str):
     attempts = claim_batch(host_id, 1)
@@ -584,13 +617,12 @@ def claim_batch(host_id: str, limit: int = 1):
     ):
         return []
     methods = {(p.stage_kind, p.method) for p in advertised}
-    eligible = Q(
-        profile_id__in=[
-            p.pk
-            for p in available_profiles
-            if p.fingerprint in advertised_fingerprints or (p.stage_kind, p.method) in methods
-        ]
-    )
+    eligible_ids = [
+        p.pk
+        for p in available_profiles
+        if p.fingerprint in advertised_fingerprints or (p.stage_kind, p.method) in methods
+    ]
+    eligible = Q(profile_id__in=eligible_ids)
     blocked = WorkStage.dependencies.through.objects.filter(
         from_workstage_id=OuterRef("pk")
     ).exclude(to_workstage__state="completed")
@@ -609,6 +641,8 @@ def claim_batch(host_id: str, limit: int = 1):
     runnable = (
         WorkStage.objects.filter(
             state="ready",
+            # The hint narrows the set first; the exact check below still decides.
+            blocked=False,
             execution__paused=False,
             available_at__lte=now,
             profile__validated=True,
@@ -738,6 +772,19 @@ def claim_batch(host_id: str, limit: int = 1):
         # query 6.6 s against the 3 s statement limit, and every GPU claim
         # failed while other users' GPU work waited.
         candidates = candidates.filter(foreground)
+    else:
+        # Rank background work from each profile's head of runnable stages in
+        # queue order, not from the whole backlog. On 8 December, with 50,000
+        # runnable background stages, ranking them took each GPU claim past its
+        # 3 s statement limit, and the GPU sat idle. Within a profile, a stage
+        # past the head waits for the stages queued before it; across profiles
+        # and for all foreground and priority work, the ranking is unchanged.
+        candidates = candidates.filter(
+            foreground
+            | Q(pk__in=_background_heads(eligible_ids, now))
+            | Q(priority__gt=0)
+            | Q(execution__priority__gt=0)
+        )
     # A page full of resource-blocked GPU work must not hide CPU work or a
     # compatible GPU pair beyond that page. Keep the oldest candidate of each
     # class for its waiting reason/fairness barrier, and preselect fitting

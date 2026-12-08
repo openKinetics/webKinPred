@@ -231,10 +231,10 @@ def coalesce(limit=64, *, cross_jobs=None, profile_id=None, batch_limit=4, pendi
             )
             .annotate(
                 tried=Exists(attempts),
-                blocked=Exists(blocked),
+                has_blocked_dependency=Exists(blocked),
                 has_inputs=Exists(ArtifactDependency.objects.filter(stage_id=OuterRef("pk"))),
             )
-            .filter(tried=False, blocked=False)
+            .filter(tried=False, has_blocked_dependency=False)
             .order_by(
                 "execution__background",
                 "-execution__priority",

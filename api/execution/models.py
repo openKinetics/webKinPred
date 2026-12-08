@@ -88,6 +88,15 @@ class WorkStage(models.Model):
     failures = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(default=timezone.now)
     completed_at = models.DateTimeField(null=True)
+    # Claim hints, kept by database triggers (migration 0048) and corrected by the
+    # controller's sweep (``stage_hints``). ``blocked``: a dependency is unfinished.
+    # ``queued_at``: the queue time claims rank by, COALESCE(oldest_consumer_at,
+    # job submission, execution creation). Claims still prove dependencies
+    # exactly, so a stale hint can only delay a stage until the sweep corrects it.
+    blocked = models.BooleanField(default=False, db_default=False)
+    queued_at = models.DateTimeField(null=True)
+
+    DATABASE_MAINTAINED = ("blocked", "queued_at")
 
     class Meta:
         constraints = [
@@ -105,7 +114,27 @@ class WorkStage(models.Model):
                 condition=~models.Q(state="completed"),
                 name="stage_unfinished_id",
             ),
+            models.Index(
+                fields=["profile", "queued_at", "created_at"],
+                condition=models.Q(state="ready", blocked=False),
+                name="stage_ready_queue",
+            ),
         ]
+
+    def save(self, *args, **kwargs):
+        # An instance loaded before a dependency finished must not write back
+        # the hints the database has since changed.
+        if (
+            not self._state.adding
+            and kwargs.get("update_fields") is None
+            and not kwargs.get("force_insert")
+        ):
+            kwargs["update_fields"] = [
+                field.name
+                for field in self._meta.concrete_fields
+                if not field.primary_key and field.name not in self.DATABASE_MAINTAINED
+            ]
+        super().save(*args, **kwargs)
 
 
 class RecoveryBatch(models.Model):

@@ -32,6 +32,9 @@ class Command(BaseCommand):
             last_cohort_refresh = 0
             last_dependency_order_refresh = 0
             dependency_order_cursor = 0
+            last_recent_hints = 0
+            last_hint_sweep = 0
+            hint_cursor = None
             while True:
                 if settings.EXECUTION_V2_ENABLED:
                     if time.monotonic() - last_priority_refresh >= 5:
@@ -57,6 +60,19 @@ class Command(BaseCommand):
                                 "Shared dependency queue-age refresh deferred"
                             )
                         last_dependency_order_refresh = time.monotonic()
+                    if time.monotonic() - last_recent_hints >= 2:
+                        from api.execution import stage_hints
+
+                        try:
+                            stage_hints.refresh_recent()
+                            if time.monotonic() - last_hint_sweep >= 10:
+                                hint_cursor, _ = stage_hints.sweep(hint_cursor)
+                                last_hint_sweep = time.monotonic()
+                        except OperationalError:
+                            import logging
+
+                            logging.getLogger(__name__).warning("Stage claim hints deferred")
+                        last_recent_hints = time.monotonic()
                     from api.execution.preparation import candidate_rules, preparation_candidates
 
                     preparation_rules = candidate_rules()
