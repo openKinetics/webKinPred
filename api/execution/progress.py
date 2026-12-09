@@ -214,8 +214,10 @@ def shared_embedding_summaries(execution):
     ]
 
 
-def stage_summaries(execution):
+def stage_summaries(execution, kinds=None):
     stages = execution.stages.exclude(state="canceled")
+    if kinds is not None:
+        stages = stages.filter(kind__in=kinds)
     if connection.vendor == "postgresql":
         # Payloads can contain thousands of inputs and immutable manifests.
         # Read only their counters on each five-second progress heartbeat.
@@ -265,6 +267,8 @@ def refresh(execution, *, scan_before_lock=False):
             ):
                 refresh(owner)
         return
+    if Job.objects.filter(pk=execution.job_id, status="Completed").exists():
+        return finalize(execution)
     # Background projections scan before taking the job lock. A newer summary
     # or final publication invalidates that snapshot rather than regressing it.
     captured_at = timezone.now()
@@ -318,6 +322,48 @@ def refresh(execution, *, scan_before_lock=False):
                 embedding_need_computation=embedding_total,
                 embedding_computed=embedding_done,
                 embedding_remaining=embedding_total - embedding_done,
+                updated_at=timezone.now(),
+            )
+            total += count
+            done += completed
+        Job.objects.filter(pk=job.pk).update(total_predictions=total, predictions_made=done)
+
+
+def finalize(execution):
+    """Write a completed job's final progress from its own prediction stages.
+
+    Every embedding a completed job waited for has finished, so its embedding
+    counters keep their last count and are marked done; the shared-output scan
+    is not repeated. On 9 December that scan of large requests always hit its
+    10 s limit, so their forced final projection never cleared: it reran about
+    every 100 s for days and kept production's disk near its launch limit, while
+    the completed jobs still showed their last running counts.
+    """
+    predictions = [s for s in stage_summaries(execution, kinds=["predict"]) if s["has_rows"]]
+    targets = getattr(execution, "projected_targets", None)
+    if targets is None:
+        targets = execution.specification.get("targets", [])
+    with transaction.atomic():
+        job = Job.objects.select_for_update().get(pk=execution.job_id)
+        total, done = 0, 0
+        for target in targets:
+            mine = [s for s in predictions if s["target"] == target]
+            count = sum(s["units"] for s in mine)
+            completed = sum(
+                s["units"] if s["state"] == "completed" else min(s["progress"], s["units"])
+                for s in mine
+            )
+            finished = bool(mine) and all(s["state"] == "completed" for s in mine)
+            JobProgressStage.objects.filter(job=job, target=target).update(
+                status="completed" if finished else "pending",
+                predictions_total=count,
+                predictions_made=completed,
+                molecules_total=count,
+                molecules_processed=completed,
+                embedding_state="done",
+                embedding_need_computation=models.F("embedding_total"),
+                embedding_computed=models.F("embedding_total"),
+                embedding_remaining=0,
                 updated_at=timezone.now(),
             )
             total += count

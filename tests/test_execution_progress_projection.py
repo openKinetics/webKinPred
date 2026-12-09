@@ -311,6 +311,58 @@ def test_background_snapshot_does_not_overwrite_newer_public_progress(ready_work
     assert summary.predictions_made == 8
 
 
+@pytest.mark.django_db(transaction=True)
+def test_completed_job_publishes_final_progress_without_the_shared_scan(ready_work, monkeypatch):
+    # On 9 December the shared scan of large completed requests always timed out,
+    # so their forced final projection reran every ~100 s and never published.
+    from api.execution import progress
+    from api.execution.models import ExecutionOutbox
+    from api.models import JobProgressStage
+    from django.utils import timezone
+
+    stage = ready_work[1][0]
+    owner = stage.execution
+    stage.target = "kcat"
+    stage.state = "completed"
+    stage.payload = {"rows": [{}], "shape": {"units": 9}}
+    stage.save()
+    job = owner.job
+    job.requested_rows = 17010
+    job.status = "Completed"
+    job.completion_time = timezone.now()
+    job.save(update_fields=["requested_rows", "status", "completion_time"])
+    summary = JobProgressStage.objects.create(
+        job=job,
+        target="kcat",
+        stage_index=0,
+        predictions_made=2,
+        embedding_state="running",
+        embedding_total=40,
+        embedding_computed=31,
+        embedding_remaining=9,
+    )
+    monkeypatch.setattr(
+        progress, "shared_embedding_summaries", Mock(side_effect=AssertionError("rescanned"))
+    )
+    progress.request_refresh(owner, force=True)
+    assert progress.project_pending() == 1
+    event = ExecutionOutbox.objects.get(key=f"progress:{owner.pk}")
+    assert event.published_at is not None and not event.event["force"]
+    summary.refresh_from_db()
+    assert (summary.status, summary.predictions_total, summary.predictions_made) == (
+        "completed",
+        9,
+        9,
+    )
+    assert (summary.embedding_state, summary.embedding_computed, summary.embedding_remaining) == (
+        "done",
+        40,
+        0,
+    )
+    job.refresh_from_db()
+    assert (job.total_predictions, job.predictions_made) == (9, 9)
+
+
 def test_running_heartbeat_cadence_preserves_fencing(tmp_path, monkeypatch):
     agent = Agent({"root": str(tmp_path), "host_id": "test", "budgets": {"disk_headroom": 0}})
     agent.docker = Mock(return_value=json.dumps([{"State": {"Running": True}}]))
