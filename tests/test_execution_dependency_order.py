@@ -131,3 +131,28 @@ def test_cohort_retains_inherited_age_and_all_original_consumers():
     merged = WorkStage.objects.get(pk=ids[0])
     assert merged.oldest_consumer_at == age
     assert set(head.dependencies.values_list("pk", flat=True)) == {merged.pk}
+
+
+def test_page_that_times_out_is_skipped_not_retried(ready_work, monkeypatch):
+    # On 9 December a page of large requests always hit its 3 s limit, and the
+    # sweep retried that page forever without reaching the requests after it.
+    from api.execution import dependency_order
+    from django.db import connection, transaction
+
+    _, (producer, _) = ready_work
+    slow, _ = consumer(producer, "slowpage", timezone.now() - timedelta(days=2))
+    newest, _ = consumer(producer, "nextpage", timezone.now() - timedelta(days=1))
+    refresh = dependency_order._refresh
+
+    def timeout(cursor, ids):
+        if ids == [slow.pk]:
+            cursor.execute("SET LOCAL statement_timeout = '10ms'; SELECT pg_sleep(1)")
+        return refresh(cursor, ids)
+
+    monkeypatch.setattr(dependency_order, "_refresh", timeout)
+    with transaction.atomic():
+        assert refresh_dependency_order(limit=1) == (slow.pk, 0)
+        assert refresh_dependency_order(slow.pk, limit=1) == (newest.pk, 1)
+        assert connection.needs_rollback is False
+    producer.refresh_from_db()
+    assert producer.oldest_consumer_at == newest.job.submission_time

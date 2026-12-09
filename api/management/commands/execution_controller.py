@@ -46,10 +46,13 @@ class Command(BaseCommand):
                         from api.execution.dependency_order import refresh_dependency_order
 
                         try:
+                            # One request per page: the walk's cost grows faster
+                            # than its page, and the result (the oldest consumer
+                            # age) accumulates across pages.
                             deadline = time.monotonic() + 1
-                            for _ in range(8):
+                            for _ in range(32):
                                 dependency_order_cursor, _ = refresh_dependency_order(
-                                    dependency_order_cursor, limit=32
+                                    dependency_order_cursor, limit=1
                                 )
                                 if not dependency_order_cursor or time.monotonic() >= deadline:
                                     break
