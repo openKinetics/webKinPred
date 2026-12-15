@@ -34,9 +34,22 @@ regenerable items:
 - exited `wk-*` containers;
 - the Docker build cache.
 
-Free space rose to 25.9 GiB, still below the 50 GiB floor. The operator decides on the
-larger directories (research data, unused LLM weights and images, webKinPred cutover
-leftovers).
+Free space rose to 25.9 GiB, still below the 50 GiB floor.
+
+At 19:30 the operator chose three old research directories for deletion. They were not in
+use, and no webKinPred path linked to them:
+
+| Directory | Size |
+| --- | --- |
+| `saleh/kinetics/results/embeddings/prot_t5_res` | 623 GiB |
+| `saleh/kinetics/results/pca_reps` | 123 GiB |
+| `Documents/llama` | 153 GiB |
+
+Free space went from 25.1 to 922.9 GiB. The webKinPred cutover leftovers stay for now:
+
+- the `webkinpred_release_registry` volume (53 GiB);
+- the staging folders `production-backup` (17 GiB) and `production-profile-archive29`
+  (16 GiB).
 
 ## Production
 
