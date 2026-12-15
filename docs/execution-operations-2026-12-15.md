@@ -23,6 +23,21 @@ its 50 GiB `disk_headroom`.
   - Those wait for 6,307 shared cohort embeddings, which are runnable.
   - Each cohort adds residue matrices until the predictions that read them complete.
 
+### First cleanup
+
+The host was back at 19:06, with 13.9 GiB free. At the operator's request, I deleted only
+regenerable items:
+
+- mamba package archives and index cache;
+- the uv cache;
+- 18 disabled snap revisions;
+- exited `wk-*` containers;
+- the Docker build cache.
+
+Free space rose to 25.9 GiB, still below the 50 GiB floor. The operator decides on the
+larger directories (research data, unused LLM weights and images, webKinPred cutover
+leftovers).
+
 ## Production
 
 All 70 other users' unfinished jobs (69 Pending, 1 Processing) had only ready stages. None
