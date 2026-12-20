@@ -93,3 +93,82 @@ From 15 to 20 December, free space fell from 24.0 to 17.7 GiB:
   above the floor within a day, and reaches the floor within about two days.
 - Nothing in the staging folder frees space. `models-release` (36 GiB) is hard links to
   `models/`.
+
+## Production floor lowered to 10 GiB (operator request)
+
+At the operator's request, production's `disk_headroom` went from 15 to 10 GiB.
+
+- **Supervisor:** `live20/production.json` (backup `production.json.before1220`). The
+  supervisor applies the larger of its own and the control plane's headroom, so both had to
+  change. The drained supervisor was restarted at 12:20 and resumed.
+- **Control plane:** `EXECUTION_HOSTS_JSON` in `live20/execution.env.r170h`. The image is
+  unchanged (r170). Backend, controller and control worker were recreated at 12:21
+  (`deploy170h_run.sh`). All 43 unfinished jobs were present with unchanged checksums, and
+  Redis was identical.
+- **Interruption.** The control-plane restart interrupted 23 KinForm-L similarity attempts on
+  the GPU host. They had run since 11:37-11:48 and were retried. Avoid control restarts while
+  long attempts run.
+- `retention.py` aims to keep the headroom plus 10 GiB free, so cache eviction now targets
+  20 GiB free on production.
+
+## Database compaction (operator request)
+
+The operator asked to delete finished jobs' execution records and rebuild the three largest
+tables.
+
+### What was deleted
+
+Stage and attempt rows were kept. The status API computes completed jobs' stage counts and
+active execution time from them. Only bookkeeping that finished jobs no longer read was
+removed:
+
+- **Prediction payloads** (new `--strip-payloads` phase of `execution_prune_history`, commit
+  71c4c10, run from the one-off image `webkinpred-control-fix:r171`; services stay on r170).
+  - Every prediction chunk stored the request's whole experimental-results list (about
+    2.3 MB uncompressed), plus its sequence map, molecular inputs and unit context.
+  - Only the stage runner reads these keys. Recovery re-runs only embedding stages and the
+    KinForm pool and binding steps.
+  - Removed from 90,893 finished predictions of completed jobs. Shape, rows, offset, chunk
+    and outputs stay.
+- **Input links** of finished prediction, similarity and assembly stages (existing phase):
+  36.5 million of 41.6 million rows. Embedding stages and the KinForm pool and binding steps
+  keep theirs for recovery.
+- **Residue catalogue rows** already deleted from disk (existing phase): 393,188 artifacts
+  and 416,473 locations.
+
+`release1220/prune1220_run.sh` and `prune1220b_run.sh` ran from 12:44 to 18:49. The second
+round took in the bulk user's jobs, which finished by 15:09. The I/O-pressure gate (3 %)
+protected launches throughout.
+
+### Rebuild
+
+`release1220/vf1220.sh run` ran from 18:57 to 19:13:
+
+- snapshotted the queue;
+- blocked submissions with the maintenance file;
+- drained both hosts (no attempts were live);
+- stopped the controller and control worker;
+- ran `VACUUM (FULL, ANALYZE)` on each table, smallest rebuilt copy first, checking free
+  space before each;
+- restored everything.
+
+| Table | Before | After |
+| --- | --- | --- |
+| `api_artifactdependency` | 15.8 GiB | 1.8 GiB |
+| `api_workstage` | 16.1 GiB | 8.7 GiB |
+| `api_artifact` | 17.3 GiB | 14.4 GiB |
+
+- The database went from 64 GB to 36 GB. Production's free space went from 14.5 to
+  39.7 GiB.
+- `api_artifact` shrank least: 11 million of its rows are permanent pooled vectors and
+  protected files.
+- Seven jobs submitted during the day finished normally. Redis was identical before and
+  after.
+- Status for completed jobs still reports full stage counts and active time, for example
+  `RDBUrDo`: 1,663 of 1,663 stages.
+
+### Keeping it small
+
+- The database grows mainly with catalogue rows (permanent vectors) and stage payloads.
+- Running `execution_prune_history --apply --strip-payloads` periodically, with I/O gating,
+  keeps the freed space reused. The files shrink only with another rebuild.
