@@ -9,10 +9,13 @@ projection, this removes:
 * catalogue rows of residue matrices (transient artifacts) that have no ready copy, no
   remaining input link and a finished producer of such a request (or of a shared batch),
   with their location rows. A later request needing the same matrix plans it normally.
+* with --strip-payloads, the run-time inputs (RUNTIME_ONLY) in the payloads of their
+  finished prediction stages. Each chunk carried the request's whole experimental-results
+  list; only the stage runner reads these keys.
 
-Job records and results, stage and attempt records, stage payloads, pooled vectors and
-anything an unfinished request uses are kept. Deleted rows leave reusable space in the
-tables; the database files do not shrink.
+Job records and results, stage and attempt records, the rest of each stage payload, pooled
+vectors and anything an unfinished request uses are kept. Deleted rows leave reusable space
+in the tables; the database files do not shrink until the tables are rebuilt.
 """
 
 import json
@@ -36,6 +39,10 @@ from django.utils import timezone
 FINISHED = ["completed", "canceled"]
 # recovery._recoverable(): these producers are regenerated from their own inputs.
 RECOVERABLE_METHODS = ["KinForm-pool", "KinForm-binding"]
+RECOVERABLE_STEPS = {"kinform_pool", "kinform_binding_merge"}
+# Read only by tools/executor/runner.py while the stage runs. Progress and status read
+# shape, rows, offset and chunk, which stay.
+RUNTIME_ONLY = ["experimental_results", "seqmap", "molecular", "unit_context"]
 GRAPH_LOCK = 481726392
 
 
@@ -50,6 +57,9 @@ class Command(BaseCommand):
         parser.add_argument("--max-seconds", type=float, default=0)
         parser.add_argument("--max-io-pressure", type=float, default=3.0)
         parser.add_argument("--skip-links", action="store_true")
+        parser.add_argument("--skip-residues", action="store_true")
+        parser.add_argument("--strip-payloads", action="store_true")
+        parser.add_argument("--payload-batch", type=int, default=500)
 
     def handle(self, *args, **options):
         self.apply, self.batch, self.pause = options["apply"], options["batch"], options["pause"]
@@ -63,7 +73,10 @@ class Command(BaseCommand):
             cursor.execute("SET max_parallel_workers_per_gather = 0")
         summary = {"apply": self.apply, "cutoff": self.cutoff.isoformat()}
         summary["input_links"] = 0 if options["skip_links"] else self.prune_links()
-        summary.update(self.prune_residues())
+        if not options["skip_residues"]:
+            summary.update(self.prune_residues())
+        if options["strip_payloads"]:
+            summary["stripped_payloads"] = self.strip_payloads(options["payload_batch"])
         self.stdout.write(json.dumps(summary))
 
     def expired(self):
@@ -133,6 +146,44 @@ class Command(BaseCommand):
                         ArtifactDependency.objects.filter(pk__in=ids).delete()
                     self.yield_to_load()
         return deleted
+
+    def strip_payloads(self, batch):
+        """Drop run-time inputs from finished prediction payloads of completed requests.
+
+        Recovery re-runs only embedding stages and the KinForm pool and binding steps, so
+        a finished prediction of a completed request never runs again.
+        """
+        executions, stripped = self.finished_requests(), 0
+        for offset in range(0, len(executions), 100):
+            stages = [
+                pk
+                for pk, method, step in WorkStage.objects.filter(
+                    execution_id__in=executions[offset : offset + 100],
+                    kind="predict",
+                    state__in=FINISHED,
+                    payload__has_any_keys=RUNTIME_ONLY,
+                ).values_list("pk", "method", "payload__step")
+                if method not in RECOVERABLE_METHODS and step not in RECOVERABLE_STEPS
+            ]
+            for start in range(0, len(stages), batch):
+                if self.expired():
+                    return stripped
+                ids = stages[start : start + batch]
+                if not self.apply:
+                    stripped += len(ids)
+                    continue
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL statement_timeout = 60000")
+                        cursor.execute(
+                            "UPDATE api_workstage SET payload = payload - %s::text[] "
+                            "WHERE id = ANY(%s::uuid[]) AND kind = 'predict' "
+                            "AND state = ANY(%s::text[])",
+                            [RUNTIME_ONLY, [str(pk) for pk in ids], FINISHED],
+                        )
+                        stripped += cursor.rowcount
+                self.yield_to_load()
+        return stripped
 
     def eligible_residues(self, page):
         ids = [pk for pk, _ in page]

@@ -167,3 +167,53 @@ def test_pruning_waits_while_host_io_pressure_would_refuse_launches(monkeypatch)
     command.pause, command.max_io_pressure, command.deadline = 0.2, 3.0, None
     command.yield_to_load()
     assert waits == [0.2, 5]
+
+
+def test_strip_payloads_drops_only_runtime_inputs_of_finished_predictions():
+    payload = {
+        "experimental_results": [{"kcat": 1.0}] * 3,
+        "seqmap": {"MAAA": "sid"},
+        "molecular": {"m": []},
+        "unit_context": {"u": 1},
+        "shape": {"rows": 2, "units": 2},
+        "rows": 2,
+        "offset": 0,
+        "chunk": 0,
+        "outputs": [{"id": "x"}],
+    }
+    old = request("stripjob", "Completed", finished_hours_ago=48)
+    live = request("stripLive", "Processing")
+    recent = request("stripNew", "Completed", finished_hours_ago=1)
+
+    def make(execution, key, kind="predict", method="DLKcat", state="completed", **extra):
+        return WorkStage.objects.create(
+            execution=execution,
+            key=key,
+            kind=kind,
+            method=method,
+            state=state,
+            payload={**payload, **extra},
+        )
+
+    stripped = make(old, "predict:kcat:0")
+    binding = make(old, "binding", method="KinForm-binding")
+    merge = make(old, "merge", method="KinForm-L", step="kinform_binding_merge")
+    embedding = make(old, "embed", kind="embedding")
+    unfinished = make(live, "predict:kcat:0", state="ready")
+    young = make(recent, "predict:kcat:0")
+
+    assert prune("--skip-links", "--skip-residues", "--strip-payloads")["stripped_payloads"] == 1
+    stripped.refresh_from_db()
+    assert "seqmap" in stripped.payload  # Dry run.
+
+    summary = prune("--skip-links", "--skip-residues", "--strip-payloads", "--apply")
+    assert summary["stripped_payloads"] == 1
+    stripped.refresh_from_db()
+    assert stripped.payload == {
+        k: v
+        for k, v in payload.items()
+        if k not in {"experimental_results", "seqmap", "molecular", "unit_context"}
+    }
+    for kept in (binding, merge, embedding, unfinished, young):
+        kept.refresh_from_db()
+        assert "seqmap" in kept.payload and "experimental_results" in kept.payload, kept.key
