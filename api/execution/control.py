@@ -141,29 +141,44 @@ def bind_profiles():
     for pk, profile_id, kind, method_key, target, execution_id, step, shape in stages:
         identity, methods, execution_versions = specifications[execution_id]
         shape = shape or {}
-        for profile in candidates.get((kind, method_key), []):
-            if target not in profile.settings.get("targets", [target]):
-                continue
-            if profile.settings.get("step") != step:
-                continue
-            # An envelope measured with other weights/tokenizers is not transferable.
-            method = methods.get(target, method_key)
-            expected = (
-                identity.get(method)
-                if kind in {"embedding", "predict"}
-                else execution_versions.get(kind, identity)
-            )
-            if expected is None or profile.settings.get("model_identity") != expected:
-                continue
-            if all(shape.get(k, float("inf")) <= v for k, v in profile.limits.items()):
-                WorkStage.objects.filter(pk=pk, profile_id=profile_id, state="ready").update(
-                    profile=profile, waiting_reason=""
-                )
-                break
-        else:
+        # An envelope measured with other weights/tokenizers is not transferable.
+        method = methods.get(target, method_key)
+        expected = (
+            identity.get(method)
+            if kind in {"embedding", "predict"}
+            else execution_versions.get(kind, identity)
+        )
+        fitting = [
+            profile
+            for profile in candidates.get((kind, method_key), [])
+            if target in profile.settings.get("targets", [target])
+            and profile.settings.get("step") == step
+            and expected is not None
+            and profile.settings.get("model_identity") == expected
+            and all(shape.get(k, float("inf")) <= v for k, v in profile.limits.items())
+        ]
+        if not fitting:
             WorkStage.objects.filter(pk=pk, state="ready").update(
                 waiting_reason="profiling_required"
             )
+            continue
+        # Envelope clones share their measured profile's fingerprint and differ only
+        # in limits and reservations. Id order alone put "rows100000" before
+        # "rows20000", so a 19,432-row assembly reserved 4.5 GiB of disk instead of
+        # 1.8 GiB. Keep the first match's fingerprint (its host and image) and take
+        # the smallest reservation among its clones that cover this input.
+        profile = min(
+            (p for p in fitting if p.fingerprint == fitting[0].fingerprint),
+            key=lambda p: (
+                p.resources.get("ram", 0),
+                p.resources.get("disk", 0),
+                p.resources.get("cpu", 0),
+                p.pk,
+            ),
+        )
+        WorkStage.objects.filter(pk=pk, profile_id=profile_id, state="ready").update(
+            profile=profile, waiting_reason=""
+        )
 
 
 def _host_settings(host_id):

@@ -734,6 +734,46 @@ def test_profile_binding_reads_only_the_compared_fields():
 
 
 @pytest.mark.django_db(transaction=True)
+def test_profile_binding_takes_the_smallest_covering_clone_of_the_first_match():
+    pipeline = {"assembly_code": "a" * 64}
+    job = Job.objects.create(public_id="tightest", prediction_type="kcat")
+    execution = control.ingest(
+        job.public_id,
+        {
+            "targets": ["kcat"],
+            "methods": {"kcat": "DLKcat"},
+            "model_versions": {"DLKcat": {"weights": "w"}},
+            "execution_versions": {"assemble": pipeline},
+        },
+        "a" * 64,
+    )
+    stage = WorkStage.objects.create(
+        execution=execution, key="assembly", kind="assemble", payload={"shape": {"rows": 19432}}
+    )
+    for pk, fingerprint, rows, ram, disk in [
+        ("a-assembly", "f" * 64, 10000, 1, 1),  # does not cover the input
+        ("a-assembly-rows100000", "f" * 64, 100000, 3, 9),
+        ("a-assembly-rows20000", "f" * 64, 20000, 2, 4),
+        ("a-assembly-rows50000", "f" * 64, 50000, 2, 9),
+        ("b-assembly-rows20000", "e" * 64, 20000, 1, 1),  # another host's measurement
+    ]:
+        ResourceProfile.objects.create(
+            id=pk,
+            fingerprint=fingerprint,
+            image="sha256:" + "a" * 64,
+            stage_kind="assemble",
+            method="",
+            validated=True,
+            settings={"model_identity": pipeline},
+            limits={"rows": rows},
+            resources={"cpu": 0.5, "ram": ram * GIB, "disk": disk * GIB},
+        )
+    control.bind_profiles()
+    stage.refresh_from_db()
+    assert stage.profile_id == "a-assembly-rows20000" and stage.waiting_reason == ""
+
+
+@pytest.mark.django_db(transaction=True)
 def test_assembly_profiles_pin_pipeline_independently_of_requested_model_subset():
     pipeline = {"assembly_code": "a" * 64}
     profile = ResourceProfile.objects.create(
